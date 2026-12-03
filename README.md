@@ -471,3 +471,280 @@ already known, so it illustrates the method and is not a forward-looking
 evaluation. The spend-model training split includes 377 of those test
 subscribers (all of the test-set non-churners), so its spend predictions are
 not independent test predictions for those subscribers.
+
+## Part D: Offline-first chat client
+
+`llm_client.call_llm(messages, temperature=0.0, max_tokens=300)` uses
+`mock_llm.post` by default, sends the OpenRouter-style chat payload, and
+returns response text only for HTTP 200. It retries only HTTP 429, at most
+three times, with waits of 0.05, 0.10, and 0.20 seconds; other HTTP errors
+raise immediately, and a response with `finish_reason="length"` issues a
+`RuntimeWarning`.
+
+For optional live use, install dependencies with
+`python -m pip install -r requirements.txt`, set `LLM_MODE=live` and
+`OPENROUTER_API_KEY` in the environment, and optionally set `LLM_API_URL`
+(default: `https://openrouter.ai/api/v1/chat/completions`). Live mode uses
+`requests.post`, sends the supplied messages to that endpoint, and requires a
+key from the environment; no key is stored in the code and no live request is
+made by the tests.
+
+The following offline demonstration resets the mock before each case:
+
+```python
+import os
+from unittest.mock import patch
+
+import mock_llm
+from llm_client import call_llm
+
+os.environ["LLM_MODE"] = "mock"
+messages = [{"role": "user", "content": "Hello"}]
+payload = {"model": "openai/gpt-4o-mini", "messages": messages}
+headers = {"Authorization": "Bearer offline", "Content-Type": "application/json"}
+
+mock_llm.reset()
+print(mock_llm.post(mock_llm.URL, headers={}, json=payload).status_code)  # 401
+mock_llm.reset()
+print(mock_llm.post("https://example.invalid/chat", headers=headers, json=payload).status_code)  # 404
+
+mock_llm.reset()
+short = mock_llm.post(mock_llm.URL, headers=headers, json={**payload, "max_tokens": 3})
+print(short.json()["choices"][0]["finish_reason"])  # length
+
+mock_llm.reset()
+question = {"role": "user", "content": "What is my name?"}
+print(call_llm([question]))  # I do not know your name.
+mock_llm.reset()
+history = [
+    {"role": "user", "content": "My name is Asha."},
+    {"role": "assistant", "content": "Hello, Asha."},
+    question,
+]
+print(call_llm(history))  # Your name is Asha.
+
+mock_llm.reset()
+original_post = mock_llm.post
+statuses = []
+
+def record_post(*args, **kwargs):
+    """Record response statuses without changing mock behavior."""
+    response = original_post(*args, **kwargs)
+    statuses.append(response.status_code)
+    return response
+
+with patch.object(mock_llm, "post", side_effect=record_post):
+    for _ in range(30):
+        call_llm(messages)
+print(statuses.count(429), len(statuses))  # 3 33
+```
+
+### Prompt design and ticket classification
+
+Run `python ticket_classifier.py` to evaluate the 146 readable tickets in
+`data/raw/tickets.csv` (the four `...` tickets are excluded). A
+`ChatPromptTemplate` is piped through a plain function that maps LangChain's
+`system`/`human`/`ai` messages to API roles and calls `call_llm`, then through
+`StrOutputParser`; the benchmark requires mock mode and disables tracing so
+ticket text is not sent to an external service. Each run resets the mock.
+
+| Prompt | Valid labels | Correct | Accuracy | Recovered 429s |
+| --- | ---: | ---: | ---: | ---: |
+| Weak | 0 / 146 | 0 / 146 | 0.00% | 18 |
+| Strong zero-shot | 146 / 146 | 123 / 146 | 84.25% | 18 |
+| Few-shot | 146 / 146 | 142 / 146 | 97.26% | 18 |
+
+The weak prompt returns explanatory text rather than an allowed label. The
+strong prompt specifies the support-classifier role, four allowed labels,
+label-only output, and no new labels; the few-shot prompt adds all 13
+examples as `Ticket: ...` followed by `Label: ...`. Predictions are saved to
+`outputs/ticket_classification.csv` with columns `ticket_id`, `true_category`,
+`zero_shot`, and `few_shot`.
+
+The four remaining few-shot errors are:
+
+| Ticket | Text | True category | Few-shot |
+| --- | --- | --- | --- |
+| T0041 | Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan. | plan_change | billing |
+| T0094 | I want to cancel my subscription because the picture keeps freezing. | cancellation | signal |
+| T0110 | Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night. | signal | cancellation |
+| T0136 | Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help. | signal | cancellation |
+
+Each mentions two intents, including negated or background intent. Add
+examples and explicit rules for negation and identifying the customer's
+primary request. Use a multi-label workflow when both issues need action.
+
+Chain-of-thought prompting can be worth the extra tokens for complex cases
+requiring several dependent reasoning steps or trade-off analysis. It is not
+needed for this short, fixed-label classification task, where concise
+instructions and examples already give strong results.
+
+### Validated ticket extraction
+
+Run `python ticket_extraction.py` to process all 150 tickets in file order with
+the offline mock. `TicketRecord` validates an optional `subscriber_id`,
+`category` (`billing`, `signal`, `plan_change`, `cancellation`, or `other`),
+`urgency` (1–5), and boolean `wants_refund`. The three hand-made examples give:
+
+| Input | Result |
+| --- | --- |
+| `urgency="3"` | Converted to integer `3` |
+| `urgency=9` | `ValidationError`: field `urgency`, type `less_than_equal` |
+| `category="refund"` | `ValidationError`: field `category`, type `literal_error` |
+
+The LangChain prompt starts with `TICKET EXTRACTOR`, inserts
+`PydanticOutputParser` format instructions using `partial`, and sends the
+unmodified ticket text as the human message. On a parser error, the pipeline
+appends the exact bad response as an assistant message and a human correction
+request starting with `VALIDATION ERROR:`, for at most two retries.
+
+| Outcome | Tickets |
+| --- | ---: |
+| Valid on first attempt | 118 |
+| Valid after one retry | 28 |
+| `manual_review` after two retries | 4 |
+
+The 32 first-attempt failures comprise 16 invalid JSON replies (12 chatty
+wrappers and 4 unreadable tickets) and 16 schema violations (6 urgency
+values of 7 and 10 invalid categories). The client recovered **23** rate
+limits; among the 146 valid records, **31** request a refund and **75** have a
+null subscriber ID.
+
+`outputs/ticket_extractions.jsonl` has one line per ticket with `ticket_id`,
+`status`, `attempts`, and `record` (a validated object or `null`). In
+production, `manual_review` tickets would be routed to a human support agent
+rather than treated as valid extracted data.
+
+### Retrieval-augmented policy assistant
+
+Run `python policy_assistant.py` to evaluate the 16 policy questions. It uses
+an in-memory `chromadb.Client()` collection with cosine distance and
+`SentenceTransformerEmbeddingFunction(model_name="all-MiniLM-L6-v2")`;
+similarity is `1 - distance`. The embedding model is downloaded on first use
+and runs locally. `chunk_text` uses 400 characters with 60-character overlap
+and includes a start only while `start + overlap < len(text)`.
+
+| Policy file | 400/60 chunks |
+| --- | ---: |
+| `cancellation_policy.txt` | 2 |
+| `plan_change_policy.txt` | 3 |
+| `recharge_and_refund_policy.txt` | 3 |
+| `retention_offers_policy.txt` | 3 |
+| `technical_support_policy.txt` | 2 |
+| **Total** | **13** |
+
+| Retrieval measure | Result |
+| --- | ---: |
+| Correct source in top 3, answerable | 12 / 12 |
+| Correct top-1 source, answerable | 12 / 12 |
+| Keyword baseline top-1, answerable | 9 / 12 |
+| Answerable top-1 similarity range | 0.334–0.637 (mean 0.514) |
+
+The four unanswerable top-1 similarities are 0.069 for the cricket question,
+-0.047 for the recipe, 0.295 for the student discount, and 0.304 for
+international roaming. Meaning-based retrieval can match paraphrases such as
+“cheaper pack” and “downgrade” even when the exact words differ, whereas the
+keyword baseline depends on shared words. The international-roaming question
+is closest to being mistaken for answerable (0.304), apparently because its
+availability wording resembles the retrieved regional-pack policy even though
+that policy does not address roaming.
+
+A rejection threshold of **0.32** lies between the lowest answerable similarity
+(0.334) and the highest unanswerable similarity (0.304). The gap between those
+ranges is only about **0.030**, leaving roughly 0.014 above and 0.016 below the
+threshold; another embedding build could move a borderline question across it.
+Below the threshold, `answer` returns exactly
+`I don't have enough information to answer that.` without calling the model;
+otherwise it sends the three source-labelled chunks as context and asks the
+model to use only that context.
+
+All **12/12** answerable grounded replies contain their expected fact, and
+**4/4** unanswerable questions receive the fallback. Without grounding, all
+16 questions get the same invented answer: “As of my last update, this is
+usually processed within 3 working days and the fee is typically INR 500.”
+The per-question results are saved to `outputs/rag_eval.csv`.
+
+| Chunk size / overlap | Chunks | Expected fact in top 3 | Grounded answer contains fact |
+| --- | ---: | ---: | ---: |
+| 400 / 60 | 13 | 12 / 12 | 12 / 12 |
+| 200 / 30 | 25 | 11 / 12 | 8 / 12 |
+
+Smaller chunks can cut a policy sentence apart or separate a fact from the
+context that makes it relevant. Even when the fact is retrieved, fragmented
+or competing chunks can cause the mock to return a different or incomplete
+sentence.
+
+### Retention Copilot
+
+Run `python copilot.py` to generate a brief for each of the 15 subscribers in
+`outputs/retention_priority.csv`. Part B's `build_modeling_table` now lives in
+`modeling/features.py` and is imported by both the Part B trainer and
+`copilot.py`, so recharge features are constructed consistently. The Copilot
+reads subscriber tenure and the six-month failed-recharge count from
+`data/tataplay.db` with SQL; the SQL count uses `COALESCE(..., 0)` for
+subscribers with no matching recharge rows. It re-scores the complete feature
+row with `outputs/churn_model.joblib`, converts SQLite `None` values to
+`NaN` before prediction, and checks its probability against the saved score
+rounded to four decimal places.
+
+Each brief retrieves three policy chunks, asks the offline model for one JSON
+object, and validates the reply with Pydantic. Parse and consistency failures
+are sent back with the previous response for up to two retries. The brief must
+match the requested subscriber and risk band and cite the real
+`retention_offers_policy.txt` file. The validated facts and brief are saved
+one per line in `outputs/retention_briefs.jsonl`.
+
+All **15** briefs were valid and consistent. Risk-band counts reflect the
+probabilities in the current priority file:
+
+| Risk band | Subscribers |
+| --- | ---: |
+| High | 14 |
+| Medium | 1 |
+| Low | 0 |
+
+The generated actions follow this rule, verified against the retention policy:
+
+| Risk band and condition | Recommended action |
+| --- | --- |
+| High, at least 3 failed recharges in six months | Auto-renew setup call and 7-day grace extension |
+| High, fewer than 3 failed recharges and tenure of at least 12 months | Loyalty discount of 15 percent |
+| High, fewer than 3 failed recharges and tenure below 12 months | Free add-on pack for 2 months |
+| Medium or Low | No retention offer |
+
+| Recommended action | Briefs |
+| --- | ---: |
+| Auto-renew setup call and 7-day grace extension | 4 |
+| Loyalty discount of 15 percent | 4 |
+| Free add-on pack for 2 months | 6 |
+| No retention offer applies | 1 |
+
+Every generated brief cites `retention_offers_policy.txt`. The action counts
+depend on this model's probabilities and the subscriber tenure and failed
+recharge counts; in particular, a probability near 0.40 can change a
+subscriber's band and recommended action.
+
+## Limitations and Next Steps
+
+- The subscriber, recharge, ticket, and policy-evaluation data are synthetic;
+  results may not reflect real subscriber behavior or operational constraints.
+- Churn features and labels describe one as-of date and one prediction window,
+  so the model has not been validated across seasons or later time periods.
+- The chat client uses a deterministic offline mock, not a deployed language
+  model; its extraction and brief-writing behavior does not establish real
+  model quality or reliability.
+- The revenue-at-risk priority list uses held-out test subscribers whose
+  outcomes are already known, so it demonstrates the calculation rather than
+  measuring forward-looking retention impact.
+- The RAG rejection threshold separates answerable and unanswerable examples
+  by only about 0.03 similarity points; small embedding changes could alter a
+  borderline decision.
+- The policy states that offers require desk approval and that recent offer
+  acceptance can make a subscriber ineligible. Those eligibility and approval
+  checks are not part of this brief-generation task and must be completed
+  before any offer is made.
+
+Next steps are to validate the model and retrieval threshold on later,
+representative data; assess real-model outputs with human reviewers; and
+connect offer eligibility, recent acceptance, and retention-desk approval
+checks before operational use.
